@@ -4,87 +4,25 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { DatabaseSync } = require('node:sqlite');
+const { db, schema } = require('./lib/db');
 const payments = require('./lib/payments');
 const wa = require('./lib/whatsapp');
 
 // ---------------------------------------------------------------- configuration
 const PORT = +process.env.PORT || 3000;
-const BASE_URL = (process.env.BASE_URL || `http://localhost:${PORT}`).replace(/\/$/, '');
+const BASE_URL = (
+  process.env.BASE_URL ||
+  (process.env.VERCEL_PROJECT_PRODUCTION_URL ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}` : `http://localhost:${PORT}`)
+).replace(/\/$/, '');
+const COOKIE_FLAGS = `HttpOnly; SameSite=Strict; Path=/${BASE_URL.startsWith('https') ? '; Secure' : ''}`;
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'changeme';
 const DEPOSIT = Math.min(100, Math.max(1, +process.env.DEPOSIT_PERCENT || 100));
 const DEFAULT_CAP = +process.env.DEFAULT_CAPACITY || 30;
 const ADMIN_WHATSAPP = (process.env.ADMIN_WHATSAPP || '').replace(/\D/g, '');
-const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'data', 'miracle.db');
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const HOLD_MIN = 30;          // minutes pour payer une place proposée tout de suite
 const APPROVED_HOLD_H = 24;   // heures pour payer après approbation depuis la liste d'attente
-
-// ---------------------------------------------------------------- base de données
-fs.mkdirSync(path.dirname(DB_PATH), { recursive: true });
-const db = new DatabaseSync(DB_PATH);
-db.exec(`
-PRAGMA journal_mode = WAL;
-PRAGMA foreign_keys = ON;
-CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS services (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  category TEXT NOT NULL, name TEXT NOT NULL, price INTEGER NOT NULL,
-  active INTEGER NOT NULL DEFAULT 1, sort INTEGER NOT NULL DEFAULT 0
-);
-CREATE TABLE IF NOT EXISTS days (date TEXT PRIMARY KEY, capacity INTEGER, closed INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS bookings (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  ref TEXT NOT NULL UNIQUE, name TEXT NOT NULL, phone TEXT NOT NULL,
-  date TEXT NOT NULL, time TEXT NOT NULL, notes TEXT,
-  total INTEGER NOT NULL,
-  status TEXT NOT NULL,   -- waitlist | awaiting_payment | confirmed | done | cancelled | expired
-  expires_at INTEGER, created_at INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_bookings_date ON bookings(date, status);
-CREATE TABLE IF NOT EXISTS booking_items (
-  booking_id INTEGER NOT NULL REFERENCES bookings(id) ON DELETE CASCADE,
-  service_id INTEGER, name TEXT NOT NULL, price INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS payments (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  booking_id INTEGER NOT NULL REFERENCES bookings(id) ON DELETE CASCADE,
-  provider TEXT NOT NULL, provider_tx TEXT, amount INTEGER NOT NULL,
-  status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS notifications (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  phone TEXT NOT NULL, message TEXT NOT NULL, status TEXT NOT NULL,
-  error TEXT, created_at INTEGER NOT NULL
-);
-`);
-
-const getSetting = (k, d) => {
-  const r = db.prepare('SELECT value FROM settings WHERE key=?').get(k);
-  return r ? r.value : d;
-};
-const setSetting = (k, v) =>
-  db.prepare('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').run(k, String(v));
-
-let SECRET = getSetting('secret');
-if (!SECRET) { SECRET = crypto.randomBytes(32).toString('hex'); setSetting('secret', SECRET); }
-
-if (db.prepare('SELECT COUNT(*) c FROM services').get().c === 0) {
-  const seed = [
-    ['Manucure', 'Manucure simple', 5000], ['Manucure', 'Manucure + vernis semi-permanent', 8000],
-    ['Manucure', 'Pose de gel', 12000], ['Manucure', 'Pose de capsules / résine', 15000],
-    ['Manucure', 'Dépose', 3000], ['Manucure', 'Nail art (supplément)', 2000],
-    ['Pédicure', 'Pédicure simple', 6000], ['Pédicure', 'Pédicure + semi-permanent', 9000],
-    ['Pédicure', 'Pédicure spa', 12000],
-    ['Soin du visage', 'Nettoyage de peau', 10000], ['Soin du visage', 'Soin hydratant éclat', 15000],
-    ['Soin du visage', 'Gommage + masque', 12000],
-    ['Soins du corps', 'Gommage corps', 15000], ['Soins du corps', 'Massage relaxant', 20000],
-    ['Soins du corps', 'Enveloppement détox', 18000],
-    ['Extras', 'Épilation sourcils', 2500], ['Extras', 'Soin paraffine des mains', 4000],
-  ];
-  const ins = db.prepare('INSERT INTO services(category,name,price,sort) VALUES (?,?,?,?)');
-  seed.forEach((s, i) => ins.run(s[0], s[1], s[2], i));
-}
+const HOLDING = "('awaiting_payment','confirmed','done')"; // statuts qui occupent une place
 
 // ---------------------------------------------------------------- utilitaires
 const TZ = 'Africa/Porto-Novo';
@@ -92,8 +30,9 @@ const today = () => new Date().toLocaleDateString('en-CA', { timeZone: TZ });
 const addDays = (d, n) => new Date(Date.parse(d + 'T00:00:00Z') + n * 864e5).toISOString().slice(0, 10);
 const fmtDate = (d) =>
   new Date(d + 'T12:00:00Z').toLocaleDateString('fr-FR', { weekday: 'long', day: 'numeric', month: 'long', timeZone: 'UTC' });
-const fcfa = (n) => new Intl.NumberFormat('fr-FR').format(n).replace(/\u202f|\u00a0/g, ' ') + ' FCFA';
+const fcfa = (n) => new Intl.NumberFormat('fr-FR').format(n).replace(/[\u202f\u00a0]/g, ' ') + ' FCFA';
 const isDate = (d) => /^\d{4}-\d{2}-\d{2}$/.test(d) && !Number.isNaN(Date.parse(d));
+const amountDue = (total) => Math.round((total * DEPOSIT) / 100);
 
 class HttpError extends Error {
   constructor(code, msg) { super(msg); this.code = code; }
@@ -113,73 +52,135 @@ function normPhone(raw) {
 }
 
 const REF_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
-function newRef() {
+async function newRef() {
   for (;;) {
     let r = 'MB-';
     for (let i = 0; i < 6; i++) r += REF_ALPHABET[crypto.randomInt(REF_ALPHABET.length)];
-    if (!db.prepare('SELECT 1 FROM bookings WHERE ref=?').get(r)) return r;
+    if (!(await db.get('SELECT 1 AS x FROM bookings WHERE ref=?', r))) return r;
   }
 }
 
-function expireStale() {
-  db.prepare("UPDATE bookings SET status='expired' WHERE status='awaiting_payment' AND expires_at IS NOT NULL AND expires_at < ?").run(Date.now());
+// ---------------------------------------------------------------- démarrage (schéma, données de départ, secret)
+let SECRET = null;
+let booted = null;
+
+const getSetting = async (k, d) => {
+  const r = await db.get('SELECT value FROM settings WHERE key=?', k);
+  return r ? r.value : d;
+};
+const setSetting = (k, v) =>
+  db.run('INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value', k, String(v));
+
+const SEED = [
+  ['Manucure', 'Manucure simple', 5000], ['Manucure', 'Manucure + vernis semi-permanent', 8000],
+  ['Manucure', 'Pose de gel', 12000], ['Manucure', 'Pose de capsules / résine', 15000],
+  ['Manucure', 'Dépose', 3000], ['Manucure', 'Nail art (supplément)', 2000],
+  ['Pédicure', 'Pédicure simple', 6000], ['Pédicure', 'Pédicure + semi-permanent', 9000],
+  ['Pédicure', 'Pédicure spa', 12000],
+  ['Soin du visage', 'Nettoyage de peau', 10000], ['Soin du visage', 'Soin hydratant éclat', 15000],
+  ['Soin du visage', 'Gommage + masque', 12000],
+  ['Soins du corps', 'Gommage corps', 15000], ['Soins du corps', 'Massage relaxant', 20000],
+  ['Soins du corps', 'Enveloppement détox', 18000],
+  ['Extras', 'Épilation sourcils', 2500], ['Extras', 'Soin paraffine des mains', 4000],
+];
+
+function boot() {
+  if (!booted) {
+    booted = (async () => {
+      await db.exec(schema());
+      // Données de départ : le drapeau et l'insertion sont dans la même transaction,
+      // donc une seule instance serveur les crée, même si plusieurs démarrent ensemble.
+      await db.tx(async (t) => {
+        const first = (await t.run("INSERT INTO settings(key,value) VALUES('seeded','1') ON CONFLICT(key) DO NOTHING")).changes === 1;
+        if (!first) return;
+        for (let i = 0; i < SEED.length; i++) {
+          await t.run('INSERT INTO services(category,name,price,sort) VALUES (?,?,?,?)', SEED[i][0], SEED[i][1], SEED[i][2], i);
+        }
+      });
+      await db.run("INSERT INTO settings(key,value) VALUES('secret',?) ON CONFLICT(key) DO NOTHING", crypto.randomBytes(32).toString('hex'));
+      SECRET = process.env.SESSION_SECRET || (await getSetting('secret'));
+    })().catch((e) => { booted = null; throw e; });
+  }
+  return booted;
 }
 
-function dayInfo(date) {
-  const row = db.prepare('SELECT capacity, closed FROM days WHERE date=?').get(date);
-  const capacity = row && row.capacity != null ? row.capacity : +getSetting('capacity', DEFAULT_CAP);
-  const closed = !!(row && row.closed);
-  const approved = db.prepare("SELECT COUNT(*) c FROM bookings WHERE date=? AND status IN ('awaiting_payment','confirmed','done')").get(date).c;
-  const waitlist = db.prepare("SELECT COUNT(*) c FROM bookings WHERE date=? AND status='waitlist'").get(date).c;
-  const full = approved >= capacity;
-  return { date, capacity, closed, approved, waitlist, full, open: !closed && !full };
+// ---------------------------------------------------------------- jours et places
+async function expireStale() {
+  await db.run("UPDATE bookings SET status='expired' WHERE status='awaiting_payment' AND expires_at IS NOT NULL AND expires_at < ?", Date.now());
 }
 
+/** État de plusieurs jours en 3 requêtes (important avec une base distante). */
+async function rangeInfo(q, dates) {
+  const first = dates[0], last = dates[dates.length - 1];
+  const rows = await q.all('SELECT date, capacity, closed FROM days WHERE date >= ? AND date <= ?', first, last);
+  const counts = await q.all(
+    `SELECT date, status, COUNT(*) AS c FROM bookings WHERE date >= ? AND date <= ? AND status IN ('awaiting_payment','confirmed','done','waitlist') GROUP BY date, status`,
+    first, last);
+  const defCap = +(await getSetting('capacity', DEFAULT_CAP));
+  return dates.map((date) => {
+    const row = rows.find((r) => r.date === date);
+    const capacity = row && row.capacity != null ? row.capacity : defCap;
+    const closed = !!(row && row.closed);
+    let approved = 0, waitlist = 0;
+    for (const c of counts) {
+      if (c.date !== date) continue;
+      if (c.status === 'waitlist') waitlist += c.c; else approved += c.c;
+    }
+    const full = approved >= capacity;
+    return { date, capacity, closed, approved, waitlist, full, open: !closed && !full };
+  });
+}
+const dayInfo = async (q, date) => (await rangeInfo(q, [date]))[0];
 const publicState = (i) => (i.closed ? 'closed' : i.full ? 'full' : 'open');
 
-function bookingView(b) {
-  const items = db.prepare('SELECT name, price FROM booking_items WHERE booking_id=?').all(b.id);
-  const di = dayInfo(b.date);
+function viewOf(b, items, di) {
   return {
     ref: b.ref, name: b.name, date: b.date, time: b.time, status: b.status, total: b.total,
-    amount: Math.round((b.total * DEPOSIT) / 100), expiresAt: b.expires_at, items,
+    amount: amountDue(b.total), expiresAt: b.expires_at, items,
     day: { state: publicState(di), open: di.open },
   };
 }
+async function bookingView(b) {
+  const items = await db.all('SELECT name, price FROM booking_items WHERE booking_id=?', b.id);
+  return viewOf(b, items, await dayInfo(db, b.date));
+}
 
+// Les notifications sont attendues (await) : sur Vercel, le travail lancé après la réponse peut être coupé.
 const notify = (phone, text) => wa.send(db, phone, text).catch((e) => console.error('notify', e.message));
 
-function itemsLine(id) {
-  return db.prepare('SELECT name FROM booking_items WHERE booking_id=?').all(id).map((r) => r.name).join(', ');
+async function itemsLine(id) {
+  return (await db.all('SELECT name FROM booking_items WHERE booking_id=?', id)).map((r) => r.name).join(', ');
 }
 
 // ---------------------------------------------------------------- paiement
 async function startPayment(b) {
-  const amount = Math.round((b.total * DEPOSIT) / 100);
-  const provider = payments.provider();
-  const { lastInsertRowid } = db.prepare('INSERT INTO payments(booking_id,provider,amount,created_at) VALUES (?,?,?,?)')
-    .run(b.id, provider, amount, Date.now());
-  const res = await payments.init({ booking: b, amount, baseUrl: BASE_URL, localTx: lastInsertRowid });
-  db.prepare('UPDATE payments SET provider_tx=? WHERE id=?').run(res.providerTx, lastInsertRowid);
+  const amount = amountDue(b.total);
+  const localTx = await db.insert('INSERT INTO payments(booking_id,provider,amount,created_at) VALUES (?,?,?,?)',
+    b.id, payments.provider(), amount, Date.now());
+  const res = await payments.init({ booking: b, amount, baseUrl: BASE_URL, localTx });
+  await db.run('UPDATE payments SET provider_tx=? WHERE id=?', res.providerTx, localTx);
   return res.url;
 }
 
-function markPaid(paymentId) {
-  const p = db.prepare('SELECT * FROM payments WHERE id=?').get(paymentId);
-  if (!p || p.status === 'paid') return p ? db.prepare('SELECT * FROM bookings WHERE id=?').get(p.booking_id) : null;
-  db.prepare("UPDATE payments SET status='paid' WHERE id=?").run(p.id);
-  const b = db.prepare('SELECT * FROM bookings WHERE id=?').get(p.booking_id);
+async function markPaid(paymentId) {
+  const p = await db.get('SELECT * FROM payments WHERE id=?', paymentId);
+  if (!p) return null;
+  // Mise à jour atomique : si le retour de paiement et le webhook arrivent ensemble, un seul passe.
+  const won = (await db.run("UPDATE payments SET status='paid' WHERE id=? AND status<>'paid'", p.id)).changes === 1;
+  const b = await db.get('SELECT * FROM bookings WHERE id=?', p.booking_id);
+  if (!won) return b;
   if (b.status === 'awaiting_payment' || b.status === 'expired') {
     // un paiement reçu après expiration est honoré : l'argent a été encaissé
-    db.prepare("UPDATE bookings SET status='confirmed', expires_at=NULL WHERE id=?").run(b.id);
-    notify(b.phone,
-      `✨ Miracle Beauty ✨\nVotre réservation ${b.ref} est confirmée !\n📅 ${fmtDate(b.date)} à ${b.time}\n💆 ${itemsLine(b.id)}\nMontant réglé : ${fcfa(p.amount)}\nÀ très vite !`);
+    await db.run("UPDATE bookings SET status='confirmed', expires_at=NULL WHERE id=?", b.id);
+    const line = await itemsLine(b.id);
+    await notify(b.phone,
+      `✨ Miracle Beauty ✨\nVotre réservation ${b.ref} est confirmée !\n📅 ${fmtDate(b.date)} à ${b.time}\n💆 ${line}\nMontant réglé : ${fcfa(p.amount)}\nÀ très vite !`);
     if (ADMIN_WHATSAPP) {
-      notify(ADMIN_WHATSAPP,
-        `✅ Réservation payée ${b.ref}\n${b.name} (+${b.phone})\n${fmtDate(b.date)} à ${b.time}\n${itemsLine(b.id)}\nTotal ${fcfa(b.total)}`);
+      await notify(ADMIN_WHATSAPP,
+        `✅ Réservation payée ${b.ref}\n${b.name} (+${b.phone})\n${fmtDate(b.date)} à ${b.time}\n${line}\nTotal ${fcfa(b.total)}`);
     }
   }
-  return db.prepare('SELECT * FROM bookings WHERE id=?').get(b.id);
+  return db.get('SELECT * FROM bookings WHERE id=?', b.id);
 }
 
 // ---------------------------------------------------------------- API cliente
@@ -195,62 +196,59 @@ async function createBooking(body) {
   if (!time) throw new HttpError(400, 'Choisissez une heure.');
   const ids = [...new Set((Array.isArray(body.services) ? body.services : []).map(Number))].filter(Number.isInteger);
   if (!ids.length || ids.length > 15) throw new HttpError(400, 'Choisissez au moins un soin.');
-  const svc = db.prepare(`SELECT id,name,price FROM services WHERE active=1 AND id IN (${ids.map(() => '?').join(',')})`).all(...ids);
+  const svc = await db.all(`SELECT id,name,price FROM services WHERE active=1 AND id IN (${ids.map(() => '?').join(',')})`, ...ids);
   if (svc.length !== ids.length) throw new HttpError(400, 'Un des soins choisis n\'est plus disponible.');
   const total = svc.reduce((s, x) => s + x.price, 0);
+  const ref = await newRef();
 
-  expireStale();
-  const info = dayInfo(date);
-  const status = info.open ? 'awaiting_payment' : 'waitlist';
-  const ref = newRef();
-  const expires = status === 'awaiting_payment' ? Date.now() + HOLD_MIN * 60000 : null;
+  await expireStale();
+  // Le verrou garantit que deux clientes qui réservent en même temps ne dépassent pas la capacité du jour.
+  const id = await db.tx(async (t) => {
+    await t.lock('day:' + date);
+    const info = await dayInfo(t, date);
+    const status = info.open ? 'awaiting_payment' : 'waitlist';
+    const expires = status === 'awaiting_payment' ? Date.now() + HOLD_MIN * 60000 : null;
+    const newId = await t.insert(
+      'INSERT INTO bookings(ref,name,phone,date,time,notes,total,status,expires_at,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)',
+      ref, name, phone, date, time, notes, total, status, expires, Date.now());
+    for (const s of svc) await t.run('INSERT INTO booking_items(booking_id,service_id,name,price) VALUES (?,?,?,?)', newId, s.id, s.name, s.price);
+    return newId;
+  });
 
-  db.exec('BEGIN');
-  let id;
-  try {
-    id = db.prepare('INSERT INTO bookings(ref,name,phone,date,time,notes,total,status,expires_at,created_at) VALUES (?,?,?,?,?,?,?,?,?,?)')
-      .run(ref, name, phone, date, time, notes, total, status, expires, Date.now()).lastInsertRowid;
-    const ins = db.prepare('INSERT INTO booking_items(booking_id,service_id,name,price) VALUES (?,?,?,?)');
-    svc.forEach((s) => ins.run(id, s.id, s.name, s.price));
-    db.exec('COMMIT');
-  } catch (e) { db.exec('ROLLBACK'); throw e; }
+  const b = await db.get('SELECT * FROM bookings WHERE id=?', id);
+  const out = { booking: await bookingView(b), payUrl: null, payError: null };
 
-  const b = db.prepare('SELECT * FROM bookings WHERE id=?').get(id);
-  const out = { booking: bookingView(b), payUrl: null, payError: null };
-
-  if (status === 'awaiting_payment') {
+  if (b.status === 'awaiting_payment') {
     try { out.payUrl = await startPayment(b); }
     catch (e) { console.error('payment init', e.message); out.payError = 'Le paiement n\'a pas pu démarrer. Réessayez depuis votre suivi.'; }
   } else {
-    notify(phone,
+    await notify(phone,
       `✨ Miracle Beauty ✨\nMerci ${name} ! Votre demande ${ref} pour le ${fmtDate(date)} est en liste d'attente. Aucun paiement n'a été débité.\nNous vous prévenons dès qu'une place est validée.\nSuivi : ${BASE_URL}/suivi?ref=${ref}`);
-    if (ADMIN_WHATSAPP) notify(ADMIN_WHATSAPP, `🕒 Nouvelle demande en liste d'attente ${ref}\n${name} (+${phone})\n${fmtDate(date)} à ${time}\n${itemsLine(id)}`);
+    if (ADMIN_WHATSAPP) await notify(ADMIN_WHATSAPP, `🕒 Nouvelle demande en liste d'attente ${ref}\n${name} (+${phone})\n${fmtDate(date)} à ${time}\n${await itemsLine(id)}`);
   }
   return out;
 }
 
-function findOwned(ref, phoneRaw) {
+async function findOwned(ref, phoneRaw) {
   const phone = normPhone(phoneRaw);
-  const b = db.prepare('SELECT * FROM bookings WHERE ref=?').get(String(ref || '').toUpperCase());
+  const b = await db.get('SELECT * FROM bookings WHERE ref=?', String(ref || '').toUpperCase());
   if (!b || !phone || b.phone !== phone) throw new HttpError(404, 'Réservation introuvable. Vérifiez la référence et le numéro.');
   return b;
 }
 
 // ---------------------------------------------------------------- API admin
-function approveBooking(b, force) {
-  if (b.status !== 'waitlist') throw new HttpError(409, 'Cette réservation n\'est pas en liste d\'attente.');
-  const info = dayInfo(b.date);
-  if (info.full && !force) throw new HttpError(409, `Le jour est complet (${info.approved}/${info.capacity}). Augmentez la capacité ou forcez.`);
-  db.prepare("UPDATE bookings SET status='awaiting_payment', expires_at=? WHERE id=?").run(Date.now() + APPROVED_HOLD_H * 3600e3, b.id);
-  notify(b.phone,
-    `✨ Miracle Beauty ✨\nBonne nouvelle ${b.name} ! Votre réservation ${b.ref} du ${fmtDate(b.date)} à ${b.time} est approuvée.\nPour la confirmer, réglez ${fcfa(Math.round((b.total * DEPOSIT) / 100))} dans les ${APPROVED_HOLD_H} h :\n${BASE_URL}/suivi?ref=${b.ref}`);
-}
-
-function adminOverview() {
-  const out = [];
-  const t = today();
-  for (let i = 0; i < 21; i++) out.push(dayInfo(addDays(t, i)));
-  return out;
+async function approveBooking(b0, force) {
+  const b = await db.tx(async (t) => {
+    await t.lock('day:' + b0.date);
+    const cur = await t.get('SELECT * FROM bookings WHERE id=?', b0.id);
+    if (!cur || cur.status !== 'waitlist') throw new HttpError(409, 'Cette réservation n\'est pas en liste d\'attente.');
+    const info = await dayInfo(t, cur.date);
+    if (info.full && !force) throw new HttpError(409, `Le jour est complet (${info.approved}/${info.capacity}). Augmentez la capacité ou forcez.`);
+    await t.run("UPDATE bookings SET status='awaiting_payment', expires_at=? WHERE id=?", Date.now() + APPROVED_HOLD_H * 3600e3, cur.id);
+    return cur;
+  });
+  await notify(b.phone,
+    `✨ Miracle Beauty ✨\nBonne nouvelle ${b.name} ! Votre réservation ${b.ref} du ${fmtDate(b.date)} à ${b.time} est approuvée.\nPour la confirmer, réglez ${fcfa(amountDue(b.total))} dans les ${APPROVED_HOLD_H} h :\n${BASE_URL}/suivi?ref=${b.ref}`);
 }
 
 // ---------------------------------------------------------------- HTTP
@@ -276,12 +274,11 @@ const cookies = (req) => Object.fromEntries((req.headers.cookie || '').split(/;\
   const i = c.indexOf('='); return [c.slice(0, i), decodeURIComponent(c.slice(i + 1))];
 }));
 const isAdmin = (req) => checkToken(cookies(req).adm);
+const clientIp = (req) => req.headers['x-real-ip'] || String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket.remoteAddress;
 
+// Limite d'essais de connexion, par instance serveur (protection de base).
 const attempts = new Map();
-function tooManyAttempts(ip) {
-  const a = attempts.get(ip);
-  return a && a.reset > Date.now() && a.n >= 8;
-}
+const tooManyAttempts = (ip) => { const a = attempts.get(ip); return a && a.reset > Date.now() && a.n >= 8; };
 function noteAttempt(ip, ok) {
   if (ok) return attempts.delete(ip);
   const a = attempts.get(ip);
@@ -298,7 +295,15 @@ function send(res, code, data, headers = {}) {
   res.end(isStr ? data : JSON.stringify(data));
 }
 
-function readBody(req) {
+async function readBody(req) {
+  // Sur Vercel, le corps JSON est déjà lu et placé dans req.body.
+  if (req.body !== undefined) {
+    const b = req.body;
+    if (Buffer.isBuffer(b) || typeof b === 'string') {
+      try { return JSON.parse(String(b) || '{}'); } catch { throw new HttpError(400, 'JSON invalide.'); }
+    }
+    return b && typeof b === 'object' ? b : {};
+  }
   return new Promise((resolve, reject) => {
     let size = 0; const chunks = [];
     req.on('data', (c) => {
@@ -314,7 +319,7 @@ function readBody(req) {
 }
 
 function serveStatic(req, res, pathname) {
-  let rel = pathname === '/' || pathname === '/suivi' ? '/index.html' : pathname === '/admin' ? '/admin.html' : pathname;
+  const rel = pathname === '/' || pathname === '/suivi' ? '/index.html' : pathname === '/admin' ? '/admin.html' : pathname;
   const file = path.normalize(path.join(PUBLIC_DIR, rel));
   if (!file.startsWith(PUBLIC_DIR + path.sep) || !fs.existsSync(file) || !fs.statSync(file).isFile()) {
     return send(res, 404, { error: 'Introuvable' });
@@ -335,34 +340,34 @@ async function route(req, res) {
   const url = new URL(req.url, BASE_URL);
   const p = url.pathname;
   const m = req.method;
-  const ip = req.socket.remoteAddress;
+  const ip = clientIp(req);
   let r;
 
   // ---- pages techniques de paiement
   if (m === 'GET' && p === '/simpay') {
-    if (payments.provider() !== 'simulated') return send(res, 404, { error: 'Introuvable' });
+    if (!payments.simulatedAllowed()) return send(res, 404, { error: 'Introuvable' });
     return send(res, 200, SIMPAY_PAGE(url.searchParams.get('tx')));
   }
   if (m === 'POST' && p === '/api/sim/confirm') {
-    if (payments.provider() !== 'simulated') throw new HttpError(404, 'Introuvable');
+    if (!payments.simulatedAllowed()) throw new HttpError(404, 'Introuvable');
     const body = await readBody(req);
-    const b = markPaid(Number(body.tx));
+    const b = await markPaid(Number(body.tx));
     return send(res, 200, { redirect: b ? `/suivi?ref=${b.ref}&paid=1` : '/' });
   }
   if (m === 'GET' && p === '/pay/return') {
-    const pay = db.prepare('SELECT * FROM payments WHERE id=?').get(Number(url.searchParams.get('tx')));
+    const pay = await db.get('SELECT * FROM payments WHERE id=?', Number(url.searchParams.get('tx')));
     if (!pay) return send(res, 302, '', { Location: '/' });
     let ok = false;
     try { ok = (await payments.verify(pay.provider_tx)) === 'approved'; } catch (e) { console.error('verify', e.message); }
-    const b = ok ? markPaid(pay.id) : db.prepare('SELECT * FROM bookings WHERE id=?').get(pay.booking_id);
+    const b = ok ? await markPaid(pay.id) : await db.get('SELECT * FROM bookings WHERE id=?', pay.booking_id);
     return send(res, 302, '', { Location: `/suivi?ref=${b.ref}${ok ? '&paid=1' : '&paid=0'}` });
   }
   if (m === 'POST' && p === '/api/webhooks/fedapay') {
     const body = await readBody(req);
     const txId = body && body.entity && body.entity.id;
-    const pay = txId && db.prepare('SELECT * FROM payments WHERE provider_tx=?').get(String(txId));
+    const pay = txId && (await db.get('SELECT * FROM payments WHERE provider_tx=?', String(txId)));
     if (pay) {
-      try { if ((await payments.verify(pay.provider_tx)) === 'approved') markPaid(pay.id); }
+      try { if ((await payments.verify(pay.provider_tx)) === 'approved') await markPaid(pay.id); }
       catch (e) { console.error('webhook verify', e.message); }
     }
     return send(res, 200, { ok: true });
@@ -374,24 +379,23 @@ async function route(req, res) {
       return send(res, 200, { deposit: DEPOSIT, provider: payments.provider(), today: today() });
     }
     if (m === 'GET' && p === '/api/services') {
-      return send(res, 200, db.prepare('SELECT id,category,name,price FROM services WHERE active=1 ORDER BY sort,id').all());
+      return send(res, 200, await db.all('SELECT id,category,name,price FROM services WHERE active=1 ORDER BY sort,id'));
     }
     if (m === 'GET' && p === '/api/availability') {
-      expireStale();
+      await expireStale();
       const t = today();
-      return send(res, 200, Array.from({ length: 28 }, (_, i) => {
-        const d = addDays(t, i); return { date: d, state: publicState(dayInfo(d)) };
-      }));
+      const dates = Array.from({ length: 28 }, (_, i) => addDays(t, i));
+      return send(res, 200, (await rangeInfo(db, dates)).map((i) => ({ date: i.date, state: publicState(i) })));
     }
     if (m === 'POST' && p === '/api/bookings') return send(res, 201, await createBooking(await readBody(req)));
     if ((r = p.match(/^\/api\/booking\/([A-Za-z0-9-]+)$/)) && m === 'GET') {
-      expireStale();
-      return send(res, 200, bookingView(findOwned(r[1], url.searchParams.get('phone'))));
+      await expireStale();
+      return send(res, 200, await bookingView(await findOwned(r[1], url.searchParams.get('phone'))));
     }
     if ((r = p.match(/^\/api\/bookings\/([A-Za-z0-9-]+)\/pay$/)) && m === 'POST') {
-      expireStale();
+      await expireStale();
       const body = await readBody(req);
-      const b = findOwned(r[1], body.phone);
+      const b = await findOwned(r[1], body.phone);
       if (b.status !== 'awaiting_payment') throw new HttpError(409, 'Cette réservation n\'attend pas de paiement.');
       try { return send(res, 200, { payUrl: await startPayment(b) }); }
       catch (e) { console.error('payment init', e.message); throw new HttpError(502, 'Le paiement n\'a pas pu démarrer. Réessayez dans un instant.'); }
@@ -407,103 +411,111 @@ async function route(req, res) {
     const ok = a.length === b.length && crypto.timingSafeEqual(a, b);
     noteAttempt(ip, ok);
     if (!ok) throw new HttpError(401, 'Mot de passe incorrect.');
-    return send(res, 200, { ok: true }, { 'Set-Cookie': `adm=${makeToken()}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200` });
+    return send(res, 200, { ok: true }, { 'Set-Cookie': `adm=${makeToken()}; ${COOKIE_FLAGS}; Max-Age=43200` });
   }
   if (m === 'POST' && p === '/api/admin/logout') {
-    return send(res, 200, { ok: true }, { 'Set-Cookie': 'adm=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0' });
+    return send(res, 200, { ok: true }, { 'Set-Cookie': `adm=; ${COOKIE_FLAGS}; Max-Age=0` });
   }
   if (p.startsWith('/api/admin/')) {
     if (!isAdmin(req)) throw new HttpError(401, 'Connexion requise.');
-    expireStale();
+    await expireStale();
 
     if (m === 'GET' && p === '/api/admin/overview') {
-      return send(res, 200, { days: adminOverview(), defaultCapacity: +getSetting('capacity', DEFAULT_CAP) });
+      const t = today();
+      const days = await rangeInfo(db, Array.from({ length: 21 }, (_, i) => addDays(t, i)));
+      return send(res, 200, { days, defaultCapacity: +(await getSetting('capacity', DEFAULT_CAP)) });
     }
     if (m === 'GET' && p === '/api/admin/bookings') {
       const date = url.searchParams.get('date');
       if (!isDate(date)) throw new HttpError(400, 'Date invalide.');
-      const rows = db.prepare('SELECT * FROM bookings WHERE date=? ORDER BY created_at').all(date);
+      const rows = await db.all('SELECT * FROM bookings WHERE date=? ORDER BY created_at', date);
+      const items = await db.all('SELECT bi.booking_id, bi.name, bi.price FROM booking_items bi JOIN bookings b ON b.id=bi.booking_id WHERE b.date=?', date);
+      const day = await dayInfo(db, date);
       return send(res, 200, {
-        day: dayInfo(date),
-        bookings: rows.map((b) => ({ id: b.id, ...bookingView(b), phone: b.phone, notes: b.notes, createdAt: b.created_at })),
+        day,
+        bookings: rows.map((b) => ({
+          id: b.id, ...viewOf(b, items.filter((i) => i.booking_id === b.id).map((i) => ({ name: i.name, price: i.price })), day),
+          phone: b.phone, notes: b.notes, createdAt: b.created_at,
+        })),
       });
     }
     if ((r = p.match(/^\/api\/admin\/days\/(\d{4}-\d{2}-\d{2})$/)) && m === 'PUT') {
       const body = await readBody(req);
-      const cur = db.prepare('SELECT * FROM days WHERE date=?').get(r[1]);
+      const cur = await db.get('SELECT * FROM days WHERE date=?', r[1]);
       const closed = body.closed != null ? (body.closed ? 1 : 0) : cur ? cur.closed : 0;
       let cap = cur ? cur.capacity : null;
       if (body.capacity !== undefined) {
         cap = body.capacity === null ? null : Math.floor(+body.capacity);
         if (cap !== null && (!(cap >= 0) || cap > 500)) throw new HttpError(400, 'Capacité invalide.');
       }
-      db.prepare('INSERT INTO days(date,capacity,closed) VALUES (?,?,?) ON CONFLICT(date) DO UPDATE SET capacity=excluded.capacity, closed=excluded.closed').run(r[1], cap, closed);
-      return send(res, 200, dayInfo(r[1]));
+      await db.run('INSERT INTO days(date,capacity,closed) VALUES (?,?,?) ON CONFLICT(date) DO UPDATE SET capacity=excluded.capacity, closed=excluded.closed', r[1], cap, closed);
+      return send(res, 200, await dayInfo(db, r[1]));
     }
     if ((r = p.match(/^\/api\/admin\/days\/(\d{4}-\d{2}-\d{2})\/approve-next$/)) && m === 'POST') {
       const body = await readBody(req);
-      const info = dayInfo(r[1]);
       const want = Math.max(1, Math.floor(+body.count || 1));
-      const room = Math.max(0, info.capacity - info.approved);
-      const take = Math.min(want, room);
-      const rows = db.prepare("SELECT * FROM bookings WHERE date=? AND status='waitlist' ORDER BY created_at LIMIT ?").all(r[1], take);
-      rows.forEach((b) => approveBooking(b, false));
-      return send(res, 200, { approved: rows.length, day: dayInfo(r[1]) });
+      const rows = await db.all("SELECT * FROM bookings WHERE date=? AND status='waitlist' ORDER BY created_at LIMIT ?", r[1], want);
+      let n = 0;
+      for (const b of rows) {
+        try { await approveBooking(b, false); n++; }
+        catch (e) { if (e instanceof HttpError && e.code === 409) break; throw e; } // jour plein : on s'arrête
+      }
+      return send(res, 200, { approved: n, day: await dayInfo(db, r[1]) });
     }
     if ((r = p.match(/^\/api\/admin\/bookings\/(\d+)\/approve$/)) && m === 'POST') {
-      const b = db.prepare('SELECT * FROM bookings WHERE id=?').get(+r[1]);
+      const b = await db.get('SELECT * FROM bookings WHERE id=?', +r[1]);
       if (!b) throw new HttpError(404, 'Introuvable');
-      approveBooking(b, !!(await readBody(req)).force);
+      await approveBooking(b, !!(await readBody(req)).force);
       return send(res, 200, { ok: true });
     }
     if ((r = p.match(/^\/api\/admin\/bookings\/(\d+)\/status$/)) && m === 'POST') {
       const { status } = await readBody(req);
       if (!['done', 'cancelled'].includes(status)) throw new HttpError(400, 'Statut invalide.');
-      const b = db.prepare('SELECT * FROM bookings WHERE id=?').get(+r[1]);
+      const b = await db.get('SELECT * FROM bookings WHERE id=?', +r[1]);
       if (!b) throw new HttpError(404, 'Introuvable');
-      db.prepare('UPDATE bookings SET status=? WHERE id=?').run(status, b.id);
+      await db.run('UPDATE bookings SET status=? WHERE id=?', status, b.id);
       if (status === 'cancelled') {
-        notify(b.phone, `Miracle Beauty : votre réservation ${b.ref} du ${fmtDate(b.date)} a été annulée. Contactez-nous pour toute question.`);
+        await notify(b.phone, `Miracle Beauty : votre réservation ${b.ref} du ${fmtDate(b.date)} a été annulée. Contactez-nous pour toute question.`);
       }
       return send(res, 200, { ok: true });
     }
     if (p === '/api/admin/services') {
-      if (m === 'GET') return send(res, 200, db.prepare('SELECT * FROM services ORDER BY sort,id').all());
+      if (m === 'GET') return send(res, 200, await db.all('SELECT * FROM services ORDER BY sort,id'));
       if (m === 'POST') {
         const b = await readBody(req);
         const name = String(b.name || '').trim().slice(0, 80), category = String(b.category || '').trim().slice(0, 40);
         const price = Math.floor(+b.price);
         if (!name || !category || !(price >= 0)) throw new HttpError(400, 'Nom, catégorie et prix requis.');
-        const sort = db.prepare('SELECT COALESCE(MAX(sort),0)+1 n FROM services').get().n;
-        const id = db.prepare('INSERT INTO services(category,name,price,sort) VALUES (?,?,?,?)').run(category, name, price, sort).lastInsertRowid;
+        const sort = (await db.get('SELECT COALESCE(MAX(sort),0)+1 AS n FROM services')).n;
+        const id = await db.insert('INSERT INTO services(category,name,price,sort) VALUES (?,?,?,?)', category, name, price, sort);
         return send(res, 201, { id });
       }
     }
     if ((r = p.match(/^\/api\/admin\/services\/(\d+)$/)) && m === 'PUT') {
       const b = await readBody(req);
-      const cur = db.prepare('SELECT * FROM services WHERE id=?').get(+r[1]);
+      const cur = await db.get('SELECT * FROM services WHERE id=?', +r[1]);
       if (!cur) throw new HttpError(404, 'Introuvable');
       const price = b.price != null ? Math.floor(+b.price) : cur.price;
       if (!(price >= 0)) throw new HttpError(400, 'Prix invalide.');
-      db.prepare('UPDATE services SET name=?, category=?, price=?, active=? WHERE id=?')
-        .run(b.name != null ? String(b.name).slice(0, 80) : cur.name, b.category != null ? String(b.category).slice(0, 40) : cur.category,
-          price, b.active != null ? (b.active ? 1 : 0) : cur.active, cur.id);
+      await db.run('UPDATE services SET name=?, category=?, price=?, active=? WHERE id=?',
+        b.name != null ? String(b.name).slice(0, 80) : cur.name, b.category != null ? String(b.category).slice(0, 40) : cur.category,
+        price, b.active != null ? (b.active ? 1 : 0) : cur.active, cur.id);
       return send(res, 200, { ok: true });
     }
     if (p === '/api/admin/settings') {
-      if (m === 'GET') return send(res, 200, { capacity: +getSetting('capacity', DEFAULT_CAP) });
+      if (m === 'GET') return send(res, 200, { capacity: +(await getSetting('capacity', DEFAULT_CAP)) });
       if (m === 'PUT') {
         const cap = Math.floor(+(await readBody(req)).capacity);
         if (!(cap >= 0 && cap <= 500)) throw new HttpError(400, 'Capacité invalide.');
-        setSetting('capacity', cap);
+        await setSetting('capacity', cap);
         return send(res, 200, { capacity: cap });
       }
     }
     if (m === 'GET' && p === '/api/admin/notifications') {
-      return send(res, 200, db.prepare('SELECT * FROM notifications ORDER BY id DESC LIMIT 100').all());
+      return send(res, 200, await db.all('SELECT * FROM notifications ORDER BY id DESC LIMIT 100'));
     }
     if ((r = p.match(/^\/api\/admin\/notifications\/(\d+)\/mark-sent$/)) && m === 'POST') {
-      db.prepare("UPDATE notifications SET status='sent' WHERE id=? AND status IN ('outbox','failed')").run(+r[1]);
+      await db.run("UPDATE notifications SET status='sent' WHERE id=? AND status IN ('outbox','failed')", +r[1]);
       return send(res, 200, { ok: true });
     }
     throw new HttpError(404, 'Introuvable');
@@ -513,18 +525,24 @@ async function route(req, res) {
   throw new HttpError(404, 'Introuvable');
 }
 
-const server = http.createServer((req, res) => {
-  route(req, res).catch((e) => {
+// Point d'entrée commun : serveur local (node server.js) et fonction Vercel (api/index.js)
+async function handler(req, res) {
+  try {
+    await boot();
+    await route(req, res);
+  } catch (e) {
     if (e instanceof HttpError) return send(res, e.code, { error: e.message });
     console.error(e);
     send(res, 500, { error: 'Erreur interne.' });
-  });
-});
+  }
+}
+
+const server = http.createServer(handler);
 
 if (require.main === module) {
   server.listen(PORT, () => {
-    console.log(`Miracle Beauty : ${BASE_URL}  (paiement : ${payments.provider()})`);
+    console.log(`Miracle Beauty : ${BASE_URL}  (base : ${db.kind}, paiement : ${payments.provider()})`);
     if (ADMIN_PASSWORD === 'changeme') console.warn('⚠ ADMIN_PASSWORD par défaut : changez-le dans .env');
   });
 }
-module.exports = { server, db };
+module.exports = { server, handler, db };

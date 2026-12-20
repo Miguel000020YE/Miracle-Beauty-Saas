@@ -1,0 +1,15 @@
+{
+  "framework": null,
+  "buildCommand": null,
+  "outputDirectory": "public",
+  "functions": {
+    "api/index.js": { "maxDuration": 20 }
+  },
+  "rewrites": [
+    { "source": "/suivi", "destination": "/index.html" },
+    { "source": "/admin", "destination": "/admin.html" },
+    { "source": "/simpay", "destination": "/api" },
+    { "source": "/pay/return", "destination": "/api" },
+    { "source": "/api/:path*", "destination": "/api" }
+  ]
+}

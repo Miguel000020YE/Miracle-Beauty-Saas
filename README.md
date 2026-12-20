@@ -1,17 +1,41 @@
 # Miracle Beauty — site de réservation
 
-Site de réservation pour soins (manucure, pédicure, visage, corps) avec fiche dynamique, paiement, liste d'attente et clôture par jour. Aucune dépendance à installer : il faut seulement **Node.js 22.5 ou plus récent**.
+Site de réservation pour soins (manucure, pédicure, visage, corps) avec fiche dynamique, paiement, liste d'attente et clôture par jour. Conçu pour **Vercel** + une base **Postgres** (Neon).
 
-## Lancer en local
+## Mise en ligne sur Vercel
+
+1. **Créer la base** : dans le projet Vercel, onglet *Storage* → *Create Database* → **Neon (Postgres)** → connecter au projet. Vercel ajoute tout seul la variable `DATABASE_URL`. Les tables et les soins de départ sont créés au premier lancement.
+2. **Variables d'environnement** (Settings → Environment Variables) :
+
+   | Variable | Valeur |
+   |---|---|
+   | `ADMIN_PASSWORD` | un mot de passe solide (obligatoire) |
+   | `PAYMENT_PROVIDER` | `fedapay` en production |
+   | `FEDAPAY_SECRET_KEY` | clé secrète FedaPay |
+   | `FEDAPAY_ENV` | `sandbox` pour tester, `live` ensuite |
+   | `BASE_URL` | l'adresse du site (ex. `https://miracle-beauty.vercel.app`), sans `/` final |
+   | `DEFAULT_CAPACITY`, `DEPOSIT_PERCENT` | facultatif (30 et 100 par défaut) |
+   | `ADMIN_WHATSAPP` | facultatif : le numéro de votre amie, pour être alertée à chaque réservation |
+   | `WHATSAPP_TOKEN`, `WHATSAPP_PHONE_ID` | facultatif : envoi WhatsApp automatique |
+
+3. **Redéployer** après avoir saisi les variables (Deployments → ⋯ → Redeploy).
+4. **Webhook FedaPay** : ajoutez `https://votre-site/api/webhooks/fedapay` dans le tableau de bord FedaPay.
+
+> **Tester avant d'avoir FedaPay** : ajoutez `ALLOW_SIMULATED_PAYMENTS=1` (avec `PAYMENT_PROVIDER=simulated`). Le paiement est alors un faux bouton. **Ne laissez jamais ce réglage ouvert au public** : n'importe qui pourrait confirmer une réservation sans payer. Sans cette variable, le faux paiement est bloqué en production.
+
+Sur Vercel, le site tourne en fonctions courtes : il n'y a aucun serveur permanent, et rien n'est écrit sur le disque. Tout est dans Postgres.
+
+## Essai en local
+
+Il faut Node.js 22.5 ou plus récent. Sans `DATABASE_URL`, le site utilise un fichier SQLite local (aucune installation).
 
 ```bash
-cp .env.example .env     # puis éditez .env (au minimum ADMIN_PASSWORD)
-npm start
+cp .env.example .env     # puis éditez .env
+npm start                # http://localhost:3000  (admin : /admin)
+npm test                 # parcours complet automatique
 ```
 
-- Site clients : http://localhost:3000
-- Espace admin : http://localhost:3000/admin
-- Test automatique du parcours complet : `npm test`
+Pour tester avec la vraie base : `npm install`, puis mettez `DATABASE_URL` (chaîne de connexion Neon) dans `.env`.
 
 ## Comment ça marche
 
@@ -19,40 +43,34 @@ npm start
 
 - Jour **ouvert** : elle paie tout de suite (Mobile Money ou carte). Sa place est gardée 30 minutes pendant le paiement, puis la réservation est **confirmée**.
 - Jour **clôturé ou complet** : sa demande va en **liste d'attente**. Rien n'est débité, et elle le voit dans « Mon suivi ».
-- Quand l'admin approuve, la cliente reçoit un message WhatsApp avec un lien pour payer (24 h pour le faire). Le paiement la fait passer dans la liste des réservations confirmées.
+- Quand l'admin approuve, la cliente reçoit un message WhatsApp avec un lien pour payer (24 h pour le faire).
 
 **Côté administratrice** (`/admin`) :
 
 - Voir les réservations de chaque jour, avec les soins demandés.
-- **Clôturer / rouvrir** un jour à la main, ou fixer sa capacité (30, 40, 50…). Quand le nombre de réservations approuvées atteint la capacité, le jour se ferme tout seul.
+- **Clôturer / rouvrir** un jour, ou fixer sa capacité. Quand les réservations approuvées atteignent la capacité, le jour se ferme tout seul (un verrou évite tout dépassement si deux clientes réservent en même temps).
 - Approuver une demande, ou « approuver les N premiers de la liste » (par ordre d'arrivée).
-- Marquer terminée ou annuler, modifier les soins et les prix, régler la capacité par défaut.
+- Marquer terminée ou annuler, modifier les soins et les prix.
 - Onglet **Messages WhatsApp** : boîte d'envoi avec bouton « Envoyer ».
-
-## Mise en ligne (à faire dans cet ordre)
-
-1. **Hébergement** : un service qui exécute Node en continu avec un disque persistant (Railway, Render, un petit VPS…). Le dossier `data/` contient la base SQLite : il doit être conservé. Réglez `BASE_URL` sur l'adresse publique.
-2. **Mot de passe admin** : changez `ADMIN_PASSWORD`. Utilisez toujours HTTPS en ligne.
-3. **Paiement réel** : créez un compte FedaPay, puis dans `.env` :
-   `PAYMENT_PROVIDER=fedapay`, `FEDAPAY_ENV=sandbox` (essais) puis `live`, `FEDAPAY_SECRET_KEY=...`.
-   Dans FedaPay, ajoutez le webhook `https://votre-site/api/webhooks/fedapay`. Le serveur vérifie toujours le statut auprès de FedaPay avant de confirmer.
-4. **WhatsApp automatique** : créez une app WhatsApp Business Cloud API chez Meta, puis renseignez `WHATSAPP_TOKEN` et `WHATSAPP_PHONE_ID`. Sans cela, les messages restent dans la boîte d'envoi de l'admin.
 
 ## À savoir
 
-- Le paiement FedaPay et l'envoi WhatsApp Meta sont écrits d'après leur documentation mais **n'ont pas pu être testés ici** (pas d'accès réseau ni de compte). Testez d'abord en mode `sandbox` avec un vrai compte avant d'ouvrir au public.
-- WhatsApp n'autorise l'envoi automatique d'un message à une cliente qui n'a jamais écrit au numéro que via des **modèles de message approuvés par Meta**. Il faudra créer ces modèles dans Meta Business pour les messages d'approbation. En attendant, la boîte d'envoi manuelle fonctionne toujours.
-- Les prix des soins fournis sont des exemples : modifiez-les dans l'onglet « Soins et tarifs ».
-- `DEPOSIT_PERCENT` permet de ne faire payer qu'un acompte (par exemple 30 %) au lieu du total.
+- Le paiement FedaPay, l'envoi WhatsApp Meta et la connexion à Postgres sont écrits d'après leur documentation mais **n'ont pas pu être testés en conditions réelles** (pas d'accès réseau ni de comptes). Testez d'abord en `sandbox`, avec une vraie base Neon, avant d'ouvrir au public.
+- WhatsApp n'autorise l'envoi automatique à une cliente qui n'a jamais écrit au numéro que via des **modèles de message approuvés par Meta**. En attendant, la boîte d'envoi manuelle fonctionne.
+- Les prix fournis sont des exemples : modifiez-les dans « Soins et tarifs ».
+- La limite d'essais de connexion admin est par instance serveur : choisissez un mot de passe long.
 - Les remboursements (annulation d'une réservation payée) se font depuis le compte du fournisseur de paiement.
-- KKiaPay n'est pas branché ; `lib/payments.js` est fait pour ajouter un autre fournisseur facilement.
+- KKiaPay n'est pas branché ; `lib/payments.js` permet d'ajouter un autre fournisseur.
 
 ## Structure
 
 ```
-server.js         API, règles de réservation, base SQLite
+api/index.js      point d'entrée Vercel
+vercel.json       routes (pages /suivi et /admin, API)
+server.js         API et règles de réservation (aussi utilisable en local)
+lib/db.js         Postgres en ligne, SQLite en local
 lib/payments.js   simulé + FedaPay
 lib/whatsapp.js   WhatsApp Cloud API + boîte d'envoi
-public/           site clients (index.html, app.js) et admin (admin.html, admin.js), style.css
+public/           site clients et admin
 test/scenario.js  test de bout en bout
 ```
