@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Miracle Beauty — Réservez votre soin</title>
+<meta name="description" content="Manucure, pédicure, soins du visage et du corps. Composez votre fiche de soins et réservez en ligne chez Miracle Beauty.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@500;600;700&family=Manrope:wght@400;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="aurora"><i></i><i></i><i></i></div>
+
+<nav>
+  <a class="logo gold" href="/">Miracle <span>Beauty</span></a>
+  <div class="links">
+    <a href="#reserver">Réserver</a>
+    <a href="#suivi">Mon suivi</a>
+  </div>
+</nav>
+
+<header class="hero">
+  <div>
+    <div class="eyebrow">Manucure · Pédicure · Visage · Corps</div>
+    <h1>Votre beauté,<br><span class="gold">notre miracle</span></h1>
+    <p>Composez votre fiche de soins, choisissez votre jour et réservez en quelques minutes. Votre place est confirmée dès le paiement.</p>
+    <div class="cta">
+      <a class="btn" href="#reserver">Réserver mon soin ✨</a>
+      <a class="btn ghost" href="#suivi">Suivre ma réservation</a>
+    </div>
+  </div>
+  <div class="scene" aria-hidden="true">
+    <div class="stage"><div class="ring"></div><div class="ring r2"></div><div class="ring r3"></div><div class="ring r4"></div><div class="orb"></div></div>
+  </div>
+</header>
+
+<section id="reserver">
+  <h2 class="gold reveal">Composez votre fiche</h2>
+  <p class="lead reveal">Choisissez vos soins : votre fiche se remplit au fur et à mesure, à droite.</p>
+  <div class="book">
+    <div>
+      <div class="step reveal">
+        <h3><b>1</b>Vos soins</h3>
+        <div id="services"></div>
+      </div>
+      <div class="step reveal">
+        <h3><b>2</b>Jour et heure</h3>
+        <div class="legend">
+          <span><b style="background:var(--ok)"></b>Ouvert : paiement immédiat</span>
+          <span><b style="background:var(--warn)"></b>Clôturé / complet : liste d'attente, rien n'est débité</span>
+        </div>
+        <div class="days" id="days"></div>
+        <label for="time">Heure souhaitée</label>
+        <select id="time"></select>
+      </div>
+      <div class="step reveal">
+        <h3><b>3</b>Vos coordonnées</h3>
+        <div class="row">
+          <div><label for="name">Nom et prénom</label><input id="name" autocomplete="name" placeholder="Awa Dossou"></div>
+          <div><label for="phone">Numéro WhatsApp</label><input id="phone" type="tel" autocomplete="tel" placeholder="01 97 00 00 00"></div>
+        </div>
+        <label for="notes">Précision (facultatif)</label>
+        <textarea id="notes" rows="2" placeholder="Couleur souhaitée, allergie, etc."></textarea>
+      </div>
+    </div>
+
+    <aside class="fiche reveal" aria-live="polite">
+      <h3 class="gold">Ma fiche</h3>
+      <ul id="f-items"></ul>
+      <div class="meta" id="f-when"></div>
+      <div class="total"><span>Total</span><strong id="f-total">0 FCFA</strong></div>
+      <div id="f-note"></div>
+      <button class="btn gold" id="submit" disabled>Choisissez vos soins</button>
+      <div class="err" id="err"></div>
+    </aside>
+  </div>
+</section>
+
+<section id="suivi">
+  <h2 class="gold reveal">Mon suivi</h2>
+  <p class="lead reveal">Retrouvez l'état de votre réservation : confirmée, en liste d'attente ou en attente de paiement.</p>
+  <div class="panel reveal">
+    <div id="flash"></div>
+    <div id="mine" class="mine"></div>
+    <div class="row">
+      <div><label for="s-ref">Référence</label><input id="s-ref" placeholder="MB-XXXXXX"></div>
+      <div><label for="s-phone">Numéro WhatsApp</label><input id="s-phone" type="tel" placeholder="01 97 00 00 00"></div>
+    </div>
+    <p style="margin-top:16px"><button class="btn small" id="s-go">Voir ma réservation</button></p>
+    <div id="s-out"></div>
+  </div>
+</section>
+
+<footer>© Miracle Beauty — Manucure · Pédicure · Soins du visage · Soins du corps</footer>
+<script src="/app.js"></script>
+</body>
+</html>

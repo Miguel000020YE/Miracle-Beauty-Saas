@@ -1,0 +1,14 @@
+{
+  "name": "miracle-beauty-booking",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Site de réservation Miracle Beauty : fiche dynamique, paiement, liste d'attente et clôture par jour",
+  "main": "server.js",
+  "scripts": {
+    "start": "node --no-warnings server.js",
+    "test": "node --no-warnings test/scenario.js"
+  },
+  "engines": {
+    "node": ">=22.5"
+  }
+}

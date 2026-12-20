@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Miracle Beauty — Administration</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@500;600;700&family=Manrope:wght@400;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div class="aurora"><i></i><i></i><i></i></div>
+
+<div id="login" class="login" hidden>
+  <h2 class="gold" style="font-size:2rem">Espace administrateur</h2>
+  <label for="pw">Mot de passe</label>
+  <input id="pw" type="password" autocomplete="current-password">
+  <p><button class="btn" id="go" style="width:100%">Se connecter</button></p>
+  <div class="err" id="lerr"></div>
+</div>
+
+<div id="app" class="wrap" hidden>
+  <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+    <h2 class="gold" style="margin:0">Miracle Beauty · Admin</h2>
+    <button class="btn ghost small" id="logout">Se déconnecter</button>
+  </div>
+  <div class="tabs" id="tabs">
+    <button data-t="res" class="on">Réservations</button>
+    <button data-t="days">Jours à venir</button>
+    <button data-t="svc">Soins et tarifs</button>
+    <button data-t="msg">Messages WhatsApp</button>
+  </div>
+  <div id="view"></div>
+</div>
+<script src="/admin.js"></script>
+</body>
+</html>
